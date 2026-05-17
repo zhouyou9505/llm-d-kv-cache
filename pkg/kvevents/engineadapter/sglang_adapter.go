@@ -29,8 +29,8 @@ const (
 	// SGLang uses the same positional wire format as vLLM but may omit trailing optional fields
 	// via omit_defaults=True in msgspec.
 	// See: sglang/srt/disaggregation/kv_events.py (BlockStored, BlockRemoved classes).
-	sglangBlockStoredFieldCount  = 9 // tag + block_hashes + parent + tokens + block_size + lora_id + medium + lora_name + extra_keys
-	sglangBlockRemovedFieldCount = 3 // tag + block_hashes + medium
+	sglangBlockStoredFieldCount  = 12 // tag + block_hashes + parent + tokens + block_size + lora_id + medium + lora_name + extra_keys + group_idx + spec_kind + spec_window
+	sglangBlockRemovedFieldCount = 4  // tag + block_hashes + medium + group_idx
 
 	// Minimum required fields (excluding trailing optional ones).
 	sglangBlockStoredMinFields  = 5 // tag + block_hashes + parent + tokens + block_size
@@ -113,6 +113,9 @@ type msgpackSGLangBlockStoredEvent struct {
 	Medium          *string `msgpack:",omitempty"`
 	LoraName        *string `msgpack:",omitempty"`
 	ExtraKeys       []any   `msgpack:",omitempty"`
+	GroupID         *int    `msgpack:",omitempty"`
+	KVCacheSpecKind *string `msgpack:",omitempty"`
+	SpecWindow      *int    `msgpack:",omitempty"`
 }
 
 type msgpackSGLangBlockRemovedEvent struct {
@@ -120,6 +123,7 @@ type msgpackSGLangBlockRemovedEvent struct {
 	Tag         string
 	BlockHashes []any
 	Medium      *string `msgpack:",omitempty"`
+	GroupID     *int    `msgpack:",omitempty"`
 }
 
 // padFields pads a msgpack array to the expected field count with nil values.
@@ -184,14 +188,22 @@ func (s *SGLangAdapter) convertBlockStoredEvent(rawEventBytes []byte) (kvevents.
 		return nil, err
 	}
 
+	specKind := ""
+	if event.KVCacheSpecKind != nil {
+		specKind = *event.KVCacheSpecKind
+	}
+
 	return &kvevents.BlockStoredEvent{
-		BlockHashes: blockHashes,
-		Tokens:      event.TokenIds,
-		ParentHash:  parentHash,
-		DeviceTier:  deviceTier,
-		LoraID:      event.LoraID,
-		LoraName:    event.LoraName,
-		ExtraKeys:   extraKeys,
+		BlockHashes:              blockHashes,
+		Tokens:                   event.TokenIds,
+		ParentHash:               parentHash,
+		DeviceTier:               deviceTier,
+		LoraID:                   event.LoraID,
+		LoraName:                 event.LoraName,
+		ExtraKeys:                extraKeys,
+		GroupID:                  event.GroupID,
+		KVCacheSpecKind:          specKind,
+		KVCacheSpecSlidingWindow: event.SpecWindow,
 	}, nil
 }
 
@@ -230,6 +242,7 @@ func (s *SGLangAdapter) convertBlockRemovedEvent(rawEventBytes []byte) (kvevents
 	return &kvevents.BlockRemovedEvent{
 		BlockHashes: blockHashes,
 		DeviceTier:  deviceTier,
+		GroupID:     event.GroupID,
 	}, nil
 }
 

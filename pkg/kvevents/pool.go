@@ -254,7 +254,7 @@ func realignExtraFeatures(engineFeatures []*kvblock.BlockExtraFeatures, canonica
 // adds the new PodEntry so the EPP tracks which device tiers hold each block.
 func (p *Pool) handleDeviceTierUpdate(
 	ctx context.Context, tokens []uint32, engineKeys []kvblock.BlockHash,
-	podEntries []kvblock.PodEntry, podIdentifier, deviceTier string,
+	podEntries []kvblock.PodEntry, podIdentifier, deviceTier string, groupID *int,
 ) {
 	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
 
@@ -267,7 +267,7 @@ func (p *Pool) handleDeviceTierUpdate(
 	seen := make(map[kvblock.BlockHash]struct{})
 	var resolvedKeys []kvblock.BlockHash
 	for _, ek := range engineKeys {
-		rk, err := p.index.GetRequestKey(ctx, ek)
+		rk, err := p.index.GetRequestKeyForGroup(ctx, ek, groupID)
 		if err != nil {
 			continue
 		}
@@ -312,8 +312,21 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				effectiveModelName = *ev.LoraName
 			}
 
-			// Create PodEntry for this specific event's device tier
-			podEntries := []kvblock.PodEntry{{PodIdentifier: podIdentifier, DeviceTier: deviceTier}}
+			// Create PodEntry for this specific event's device tier and cache group.
+			podEntry := kvblock.PodEntry{
+				PodIdentifier: podIdentifier,
+				DeviceTier:    deviceTier,
+			}
+			if ev.GroupID != nil {
+				podEntry.GroupID = *ev.GroupID
+				podEntry.HasGroupID = true
+			}
+			podEntry.KVCacheSpecKind = ev.KVCacheSpecKind
+			if ev.KVCacheSpecSlidingWindow != nil {
+				podEntry.KVCacheSpecSlidingWindow = *ev.KVCacheSpecSlidingWindow
+				podEntry.HasKVCacheSpecSlidingWindow = true
+			}
+			podEntries := []kvblock.PodEntry{podEntry}
 
 			engineKeys := make([]kvblock.BlockHash, len(ev.BlockHashes))
 			for i, hash := range ev.BlockHashes {
@@ -323,7 +336,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			parentRequestKey := kvblock.EmptyBlockHash
 			if ev.ParentHash != 0 {
 				parentEngineKey := kvblock.BlockHash(ev.ParentHash)
-				key, err := p.index.GetRequestKey(ctx, parentEngineKey)
+				key, err := p.index.GetRequestKeyForGroup(ctx, parentEngineKey, ev.GroupID)
 				if err != nil {
 					debugLogger.Error(err, "Failed to get request key for parent block",
 						"parentEngineKey", parentEngineKey, "effectiveModelName", effectiveModelName)
@@ -388,7 +401,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			}
 
 			if len(requestKeys) == 0 {
-				p.handleDeviceTierUpdate(ctx, ev.Tokens, engineKeys, podEntries, podIdentifier, deviceTier)
+				p.handleDeviceTierUpdate(ctx, ev.Tokens, engineKeys, podEntries, podIdentifier, deviceTier, ev.GroupID)
 				continue
 			}
 
@@ -407,8 +420,13 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				deviceTier = strings.ToLower(ev.DeviceTier)
 			}
 
-			// Create PodEntry for this specific event's device tier
-			podEntries := []kvblock.PodEntry{{PodIdentifier: podIdentifier, DeviceTier: deviceTier}}
+			// Create PodEntry for this specific event's device tier and cache group
+			podEntry := kvblock.PodEntry{PodIdentifier: podIdentifier, DeviceTier: deviceTier}
+			if ev.GroupID != nil {
+				podEntry.GroupID = *ev.GroupID
+				podEntry.HasGroupID = true
+			}
+			podEntries := []kvblock.PodEntry{podEntry}
 
 			// Iterate over the hashes and evict each key.
 			// The Index handles engine->request key resolution internally for both

@@ -159,8 +159,18 @@ var pruneRequestKeyScript = redis.NewScript(`
 // KEYS[1] = engine key ("engine:<hash>"), KEYS[2..N] = request key hashes.
 var pruneEngineKeyScript = redis.NewScript(`
 	for i = 2, #KEYS do
-		if redis.call('HLEN', KEYS[i]) > 0 then
-			return 0
+		local fields = redis.call('HKEYS', KEYS[i])
+		for _, field in ipairs(fields) do
+			local group = string.match(field, "#group=([^#%[]+)")
+			if ARGV[1] == "" then
+				if group == nil then
+					return 0
+				end
+			else
+				if group == ARGV[1] then
+					return 0
+				end
+			end
 		end
 	end
 	redis.call('DEL', KEYS[1])
@@ -217,16 +227,9 @@ func (r *RedisIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 
 		var filteredPods []PodEntry
 		for _, p := range pods {
-			ip := strings.SplitN(p, "@", 2)[0]
-			if !filterPods || podIdentifierSet.Has(ip) {
-				tier := strings.SplitN(p, "@", 2)[1]
-				speculative := false
-				// Strip annotation suffix e.g. "gpu[speculative]" -> "gpu"
-				if idx := strings.Index(tier, "["); idx != -1 {
-					speculative = strings.Contains(tier[idx:], "speculative")
-					tier = tier[:idx]
-				}
-				filteredPods = append(filteredPods, PodEntry{PodIdentifier: ip, DeviceTier: tier, Speculative: speculative})
+			entry := ParsePodEntry(p)
+			if !filterPods || podIdentifierSet.Has(entry.PodIdentifier) {
+				filteredPods = append(filteredPods, entry)
 			}
 		}
 
@@ -258,11 +261,13 @@ func (r *RedisIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHas
 	//   many:1 (4 eng, 1 req) -> E0->R0, E1->R0, E2->R0, E3->R0
 	//   1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
 	if engineKeys != nil {
-		n := max(len(engineKeys), len(requestKeys))
-		for i := 0; i < n; i++ {
-			ek := engineKeys[i*len(engineKeys)/n]
-			rk := requestKeys[i*len(requestKeys)/n]
-			pipe.ZAdd(ctx, redisEngineKey(ek), redis.Z{Score: float64(i), Member: rk.String()})
+		for _, entry := range entries {
+			n := max(len(engineKeys), len(requestKeys))
+			for i := 0; i < n; i++ {
+				ek := engineKeys[i*len(engineKeys)/n]
+				rk := requestKeys[i*len(requestKeys)/n]
+				pipe.ZAdd(ctx, redisEngineKeyForGroup(ek, groupIDFromEntry(entry)), redis.Z{Score: float64(i), Member: rk.String()})
+			}
 		}
 	}
 
@@ -291,27 +296,28 @@ func (r *RedisIndex) Evict(ctx context.Context, key BlockHash, keyType KeyType, 
 
 	switch keyType {
 	case EngineKey:
-		rks, err := r.getRequestKeys(ctx, key)
-		if err != nil || len(rks) == 0 {
-			// Engine key not found in mapping — nothing to evict
-			return nil //nolint:nilerr // intentional: missing engine key means nothing to evict
-		}
-		for _, rk := range rks {
-			if err := r.evictPodsFromRequestKey(ctx, rk, entries); err != nil {
+		for _, entry := range entries {
+			groupID := groupIDFromEntry(entry)
+			rks, err := r.getRequestKeysForGroup(ctx, key, groupID)
+			if err != nil || len(rks) == 0 {
+				// Engine key not found in mapping — nothing to evict
+				continue //nolint:nilerr // intentional: missing engine key means nothing to evict
+			}
+			if err := r.evictPodsFromRequestKey(ctx, rks, []PodEntry{entry}); err != nil {
 				return err
 			}
-		}
-		keys := make([]string, 0, 1+len(rks))
-		keys = append(keys, redisEngineKey(key))
-		for _, rk := range rks {
-			keys = append(keys, rk.String())
-		}
-		if err := pruneEngineKeyScript.Run(ctx, r.RedisClient, keys).Err(); err != nil && !errors.Is(err, redis.Nil) {
-			return fmt.Errorf("failed to prune engine key mapping: %w", err)
+			keys := make([]string, 0, 1+len(rks))
+			keys = append(keys, redisEngineKeyForGroup(key, groupID))
+			for _, rk := range rks {
+				keys = append(keys, rk.String())
+			}
+			if err := pruneEngineKeyScript.Run(ctx, r.RedisClient, keys, redisGroupMarker(groupID)).Err(); err != nil && !errors.Is(err, redis.Nil) {
+				return fmt.Errorf("failed to prune engine key mapping: %w", err)
+			}
 		}
 		return nil
 	case RequestKey:
-		return r.evictPodsFromRequestKey(ctx, key, entries)
+		return r.evictPodsFromRequestKey(ctx, []BlockHash{key}, entries)
 	default:
 		return fmt.Errorf("unknown key type: %d", keyType)
 	}
@@ -319,12 +325,24 @@ func (r *RedisIndex) Evict(ctx context.Context, key BlockHash, keyType KeyType, 
 
 // evictPodsFromRequestKey removes the given pod entries from a single request key.
 // If the pod hash becomes empty, the request key is removed.
-func (r *RedisIndex) evictPodsFromRequestKey(ctx context.Context, requestKey BlockHash, entries []PodEntry) error {
-	redisKey := requestKey.String()
+func (r *RedisIndex) evictPodsFromRequestKey(ctx context.Context, requestKeys []BlockHash, entries []PodEntry) error {
 	pipe := r.RedisClient.Pipeline()
 
-	for _, entry := range entries {
-		pipe.HDel(ctx, redisKey, entry.String())
+	for _, requestKey := range requestKeys {
+		redisKey := requestKey.String()
+		fields, err := r.RedisClient.HKeys(ctx, redisKey).Result()
+		if err != nil && !errors.Is(err, redis.Nil) {
+			return fmt.Errorf("failed to list entries for Redis key %s: %w", redisKey, err)
+		}
+		for _, field := range fields {
+			indexedEntry := ParsePodEntry(field)
+			for _, evictEntry := range entries {
+				if PodEntryMatchesEviction(indexedEntry, evictEntry) {
+					pipe.HDel(ctx, redisKey, field)
+					break
+				}
+			}
+		}
 	}
 
 	if _, err := pipe.Exec(ctx); err != nil {
@@ -332,8 +350,11 @@ func (r *RedisIndex) evictPodsFromRequestKey(ctx context.Context, requestKey Blo
 	}
 
 	// Atomically delete the request key hash if it's now empty
-	if err := pruneRequestKeyScript.Run(ctx, r.RedisClient, []string{redisKey}).Err(); err != nil {
-		return fmt.Errorf("failed to prune empty request key: %w", err)
+	for _, requestKey := range requestKeys {
+		redisKey := requestKey.String()
+		if err := pruneRequestKeyScript.Run(ctx, r.RedisClient, []string{redisKey}).Err(); err != nil {
+			return fmt.Errorf("failed to prune empty request key: %w", err)
+		}
 	}
 
 	return nil
@@ -341,7 +362,12 @@ func (r *RedisIndex) evictPodsFromRequestKey(ctx context.Context, requestKey Blo
 
 // getRequestKeys returns all request keys mapped to the given engine key.
 func (r *RedisIndex) getRequestKeys(ctx context.Context, engineKey BlockHash) ([]BlockHash, error) {
-	vals, err := r.RedisClient.ZRange(ctx, redisEngineKey(engineKey), 0, -1).Result()
+	return r.getRequestKeysForGroup(ctx, engineKey, nil)
+}
+
+// getRequestKeysForGroup returns all request keys mapped to the given scoped engine key.
+func (r *RedisIndex) getRequestKeysForGroup(ctx context.Context, engineKey BlockHash, groupID *int) ([]BlockHash, error) {
+	vals, err := r.RedisClient.ZRange(ctx, redisEngineKeyForGroup(engineKey, groupID), 0, -1).Result()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
 			return nil, nil
@@ -362,7 +388,12 @@ func (r *RedisIndex) getRequestKeys(ctx context.Context, engineKey BlockHash) ([
 
 // GetRequestKey returns the last request key (highest score) associated with the given engineKey.
 func (r *RedisIndex) GetRequestKey(ctx context.Context, engineKey BlockHash) (BlockHash, error) {
-	vals, err := r.RedisClient.ZRevRange(ctx, redisEngineKey(engineKey), 0, 0).Result()
+	return r.GetRequestKeyForGroup(ctx, engineKey, nil)
+}
+
+// GetRequestKeyForGroup returns the last request key associated with the given scoped engine key.
+func (r *RedisIndex) GetRequestKeyForGroup(ctx context.Context, engineKey BlockHash, groupID *int) (BlockHash, error) {
+	vals, err := r.RedisClient.ZRevRange(ctx, redisEngineKeyForGroup(engineKey, groupID), 0, 0).Result()
 	if err != nil {
 		return EmptyBlockHash, err
 	}
@@ -378,5 +409,19 @@ func (r *RedisIndex) GetRequestKey(ctx context.Context, engineKey BlockHash) (Bl
 }
 
 func redisEngineKey(engineKey BlockHash) string {
-	return "engine:" + engineKey.String()
+	return redisEngineKeyForGroup(engineKey, nil)
+}
+
+func redisEngineKeyForGroup(engineKey BlockHash, groupID *int) string {
+	if groupID == nil {
+		return "engine:" + engineKey.String()
+	}
+	return fmt.Sprintf("engine:g:%d:%s", *groupID, engineKey.String())
+}
+
+func redisGroupMarker(groupID *int) string {
+	if groupID == nil {
+		return ""
+	}
+	return strconv.Itoa(*groupID)
 }

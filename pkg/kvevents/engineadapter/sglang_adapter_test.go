@@ -248,6 +248,55 @@ func TestSGLangBlockRemoved_NoMedium(t *testing.T) {
 	assert.Equal(t, "", blockRemoved.DeviceTier, "medium should default to empty")
 }
 
+// TestSGLangGroupFields tests group-aware event metadata.
+func TestSGLangGroupFields(t *testing.T) {
+	adapter := NewSGLangAdapter()
+
+	stored := []any{
+		"BlockStored",
+		[]any{uint64(700)},
+		uint64(699),
+		[]uint32{1, 2, 3, 4},
+		16,
+		nil,
+		"gpu",
+		nil,
+		nil,
+		2,
+		"full_attention",
+		nil,
+	}
+	rawBytes, err := msgpack.Marshal(stored)
+	require.NoError(t, err)
+
+	result, err := decodeEvent(rawBytes, adapter.eventConverters)
+	require.NoError(t, err)
+
+	blockStored, ok := result.(*kvevents.BlockStoredEvent)
+	require.True(t, ok)
+	require.NotNil(t, blockStored.GroupID)
+	assert.Equal(t, 2, *blockStored.GroupID)
+	assert.Equal(t, "full_attention", blockStored.KVCacheSpecKind)
+	assert.Nil(t, blockStored.KVCacheSpecSlidingWindow)
+
+	removed := []any{
+		"BlockRemoved",
+		[]any{uint64(700)},
+		"gpu",
+		2,
+	}
+	rawBytes, err = msgpack.Marshal(removed)
+	require.NoError(t, err)
+
+	result, err = decodeEvent(rawBytes, adapter.eventConverters)
+	require.NoError(t, err)
+
+	blockRemoved, ok := result.(*kvevents.BlockRemovedEvent)
+	require.True(t, ok)
+	require.NotNil(t, blockRemoved.GroupID)
+	assert.Equal(t, 2, *blockRemoved.GroupID)
+}
+
 // TestSGLangAllBlocksCleared tests decoding a valid AllBlocksCleared event.
 func TestSGLangAllBlocksCleared(t *testing.T) {
 	adapter := NewSGLangAdapter()

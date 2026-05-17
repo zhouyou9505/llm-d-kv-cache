@@ -63,7 +63,7 @@ func NewInMemoryIndex(cfg *InMemoryIndexConfig) (*InMemoryIndex, error) {
 		return nil, fmt.Errorf("failed to initialize in-memory index: %w", err)
 	}
 
-	engineToRequestKeys, err := lru.New[BlockHash, []BlockHash](cfg.Size)
+	engineToRequestKeys, err := lru.New[EngineKeyScope, []BlockHash](cfg.Size)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize in-memory engine key map: %w", err)
 	}
@@ -83,7 +83,7 @@ type InMemoryIndex struct {
 	// data holds the mapping of requestKeys to sets of pod identifiers.
 	data *lru.Cache[BlockHash, *PodCache]
 	// engineToRequestKeys holds the mapping of engineKeys to requestKeys.
-	engineToRequestKeys *lru.Cache[BlockHash, []BlockHash]
+	engineToRequestKeys *lru.Cache[EngineKeyScope, []BlockHash]
 	// podCacheSize is the maximum number of pod entries per key.
 	podCacheSize int
 }
@@ -167,15 +167,18 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 	//   many:1 (4 eng, 1 req) -> E0->R0, E1->R0, E2->R0, E3->R0
 	//   1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
 	if engineKeys != nil {
-		newMappings := make(map[BlockHash][]BlockHash)
-		n := max(len(engineKeys), len(requestKeys))
-		for i := 0; i < n; i++ {
-			ek := engineKeys[i*len(engineKeys)/n]
-			rk := requestKeys[i*len(requestKeys)/n]
-			newMappings[ek] = append(newMappings[ek], rk)
-		}
-		for ek, rks := range newMappings {
-			m.engineToRequestKeys.Add(ek, rks)
+		for _, entry := range entries {
+			newMappings := make(map[EngineKeyScope][]BlockHash)
+			n := max(len(engineKeys), len(requestKeys))
+			for i := 0; i < n; i++ {
+				ek := engineKeys[i*len(engineKeys)/n]
+				rk := requestKeys[i*len(requestKeys)/n]
+				scope := newEngineKeyScope(ek, groupIDFromEntry(entry))
+				newMappings[scope] = append(newMappings[scope], rk)
+			}
+			for scope, rks := range newMappings {
+				m.engineToRequestKeys.Add(scope, rks)
+			}
 		}
 	}
 
@@ -243,28 +246,31 @@ func (m *InMemoryIndex) Evict(ctx context.Context, key BlockHash, keyType KeyTyp
 
 	switch keyType {
 	case EngineKey:
-		rks, found := m.engineToRequestKeys.Get(key)
-		if !found {
-			traceLogger.Info("engineKey not found in mapping, nothing to evict", "engineKey", key)
-			return nil
-		}
-
-		for _, rk := range rks {
-			m.evictPodsFromRequestKey(rk, key, entries, traceLogger)
-		}
-
-		m.mu.Lock()
-		allEmpty := true
-		for _, rk := range rks {
-			if pc, found := m.data.Get(rk); found && pc != nil && pc.cache.Len() > 0 {
-				allEmpty = false
-				break
+		for _, entry := range entries {
+			scope := newEngineKeyScope(key, groupIDFromEntry(entry))
+			rks, found := m.engineToRequestKeys.Get(scope)
+			if !found {
+				traceLogger.Info("engineKey not found in mapping, nothing to evict", "engineKey", key, "group", scope.GroupID)
+				continue
 			}
+
+			for _, rk := range rks {
+				m.evictPodsFromRequestKey(rk, key, []PodEntry{entry}, traceLogger)
+			}
+
+			m.mu.Lock()
+			allEmpty := true
+			for _, rk := range rks {
+				if pc, found := m.data.Get(rk); found && pc != nil && podCacheHasScopedEntries(pc, scope) {
+					allEmpty = false
+					break
+				}
+			}
+			if allEmpty {
+				m.engineToRequestKeys.Remove(scope)
+			}
+			m.mu.Unlock()
 		}
-		if allEmpty {
-			m.engineToRequestKeys.Remove(key)
-		}
-		m.mu.Unlock()
 		return nil
 	case RequestKey:
 		m.evictPodsFromRequestKey(key, EmptyBlockHash, entries, traceLogger)
@@ -272,6 +278,18 @@ func (m *InMemoryIndex) Evict(ctx context.Context, key BlockHash, keyType KeyTyp
 	default:
 		return fmt.Errorf("unknown key type: %d", keyType)
 	}
+}
+
+func podCacheHasScopedEntries(podCache *PodCache, scope EngineKeyScope) bool {
+	podCache.mu.Lock()
+	defer podCache.mu.Unlock()
+
+	for _, entry := range podCache.cache.Keys() {
+		if entry.HasGroupID == scope.HasGroupID && (!entry.HasGroupID || entry.GroupID == scope.GroupID) {
+			return true
+		}
+	}
+	return false
 }
 
 // evictPodsFromRequestKey removes the given pod entries from a single request key's cache.
@@ -284,8 +302,13 @@ func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash,
 	}
 
 	podCache.mu.Lock()
-	for _, entry := range entries {
-		podCache.cache.Remove(entry)
+	for _, indexedEntry := range podCache.cache.Keys() {
+		for _, evictEntry := range entries {
+			if PodEntryMatchesEviction(indexedEntry, evictEntry) {
+				podCache.cache.Remove(indexedEntry)
+				break
+			}
+		}
 	}
 
 	isEmpty := podCache.cache.Len() == 0
@@ -316,7 +339,14 @@ func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash,
 // This is what Pool uses for parent hash resolution.
 // Returns an error if the engineKey mapping is missing (e.g., already evicted).
 func (m *InMemoryIndex) GetRequestKey(ctx context.Context, engineKey BlockHash) (BlockHash, error) {
-	rks, found := m.engineToRequestKeys.Get(engineKey)
+	return m.GetRequestKeyForGroup(ctx, engineKey, nil)
+}
+
+// GetRequestKeyForGroup returns the last request key associated with the given
+// engineKey in the optional KV cache group.
+func (m *InMemoryIndex) GetRequestKeyForGroup(_ context.Context, engineKey BlockHash, groupID *int) (BlockHash, error) {
+	scope := newEngineKeyScope(engineKey, groupID)
+	rks, found := m.engineToRequestKeys.Get(scope)
 	if !found || len(rks) == 0 {
 		return EmptyBlockHash, fmt.Errorf("engine key not found: %s", engineKey.String())
 	}

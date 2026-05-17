@@ -141,6 +141,9 @@ func fieldAt(fields []any, i int) any {
 //	[6] medium        string|nil        (optional, omit_defaults)
 //	[7] lora_name     string|nil        (optional, omit_defaults)
 //	[8] extra_keys    [][]any|nil       (optional, omit_defaults)
+//	[9] group_idx     int|nil           (optional, omit_defaults)
+//	[10] spec_kind    string|nil        (optional, omit_defaults)
+//	[11] spec_window  int|nil           (optional, omit_defaults)
 //
 // Trailing fields may be absent in older vLLM versions. Extra trailing fields
 // from newer vLLM versions are silently ignored.
@@ -221,14 +224,47 @@ func (v *VLLMAdapter) convertBlockStoredEvent(fields []any) (kvevents.GenericEve
 		}
 	}
 
+	// [9] group_idx (optional)
+	var groupID *int
+	if raw := fieldAt(fields, 9); raw != nil {
+		id, err := toInt(raw)
+		if err != nil {
+			return nil, fmt.Errorf("BlockStored: group_idx: %w", err)
+		}
+		groupID = &id
+	}
+
+	// [10] kv_cache_spec_kind (optional)
+	var specKind string
+	if raw := fieldAt(fields, 10); raw != nil {
+		s, ok := raw.(string)
+		if !ok {
+			return nil, fmt.Errorf("BlockStored: kv_cache_spec_kind is not a string: %T", raw)
+		}
+		specKind = s
+	}
+
+	// [11] kv_cache_spec_sliding_window (optional)
+	var specSlidingWindow *int
+	if raw := fieldAt(fields, 11); raw != nil {
+		window, err := toInt(raw)
+		if err != nil {
+			return nil, fmt.Errorf("BlockStored: kv_cache_spec_sliding_window: %w", err)
+		}
+		specSlidingWindow = &window
+	}
+
 	return &kvevents.BlockStoredEvent{
-		BlockHashes: blockHashes,
-		Tokens:      tokens,
-		ParentHash:  parentHash,
-		DeviceTier:  deviceTier,
-		LoraID:      loraID,
-		LoraName:    loraName,
-		ExtraKeys:   extraKeys,
+		BlockHashes:              blockHashes,
+		Tokens:                   tokens,
+		ParentHash:               parentHash,
+		DeviceTier:               deviceTier,
+		LoraID:                   loraID,
+		LoraName:                 loraName,
+		ExtraKeys:                extraKeys,
+		GroupID:                  groupID,
+		KVCacheSpecKind:          specKind,
+		KVCacheSpecSlidingWindow: specSlidingWindow,
 	}, nil
 }
 
@@ -238,6 +274,7 @@ func (v *VLLMAdapter) convertBlockStoredEvent(fields []any) (kvevents.GenericEve
 //	[0] tag           string
 //	[1] block_hashes  []hash
 //	[2] medium        string|nil      (optional, omit_defaults)
+//	[3] group_idx     int|nil         (optional, omit_defaults)
 func (v *VLLMAdapter) convertBlockRemovedEvent(fields []any) (kvevents.GenericEvent, error) {
 	if len(fields) < 2 {
 		return nil, fmt.Errorf("BlockRemoved: need at least 2 fields, got %d", len(fields))
@@ -261,9 +298,19 @@ func (v *VLLMAdapter) convertBlockRemovedEvent(fields []any) (kvevents.GenericEv
 		deviceTier = s
 	}
 
+	var groupID *int
+	if raw := fieldAt(fields, 3); raw != nil {
+		id, err := toInt(raw)
+		if err != nil {
+			return nil, fmt.Errorf("BlockRemoved: group_idx: %w", err)
+		}
+		groupID = &id
+	}
+
 	return &kvevents.BlockRemovedEvent{
 		BlockHashes: blockHashes,
 		DeviceTier:  deviceTier,
+		GroupID:     groupID,
 	}, nil
 }
 

@@ -86,3 +86,7 @@ func (t *tracedIndex) Lookup(
 func (t *tracedIndex) GetRequestKey(ctx context.Context, engineKey BlockHash) (BlockHash, error) {
 	return t.next.GetRequestKey(ctx, engineKey)
 }
+
+func (t *tracedIndex) GetRequestKeyForGroup(ctx context.Context, engineKey BlockHash, groupID *int) (BlockHash, error) {
+	return t.next.GetRequestKeyForGroup(ctx, engineKey, groupID)
+}

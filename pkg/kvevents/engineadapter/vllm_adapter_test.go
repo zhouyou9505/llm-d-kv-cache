@@ -247,7 +247,10 @@ func TestDecodeVLLMEvent_BlockStoredExtraTrailingFields(t *testing.T) {
 		"gpu",
 		"my-lora",
 		[]any{[]any{"extra", "keys"}}, // [8] extra_keys
-		"completely-unknown-field",    // [9] future unknown — silently ignored
+		nil,                           // [9] group_idx
+		nil,                           // [10] kv_cache_spec_kind
+		nil,                           // [11] kv_cache_spec_sliding_window
+		"completely-unknown-field",    // [12] future unknown — silently ignored
 	}
 
 	rawBytes, err := msgpack.Marshal(vllmEvent)
@@ -277,6 +280,7 @@ func TestDecodeVLLMEvent_BlockRemovedExtraTrailingFields(t *testing.T) {
 		"BlockRemoved",
 		[]any{uint64(500)},
 		"cpu",
+		nil,
 		"future-field-1",
 		"future-field-2",
 	}
@@ -291,6 +295,64 @@ func TestDecodeVLLMEvent_BlockRemovedExtraTrailingFields(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, []uint64{500}, blockRemoved.BlockHashes)
 	assert.Equal(t, "cpu", blockRemoved.DeviceTier)
+	assert.Nil(t, blockRemoved.GroupID)
+}
+
+// TestDecodeVLLMEvent_BlockStoredGroupFields tests HMA group metadata from vLLM.
+func TestDecodeVLLMEvent_BlockStoredGroupFields(t *testing.T) {
+	adapter := NewVLLMAdapter()
+
+	vllmEvent := []any{
+		"BlockStored",
+		[]any{uint64(700), uint64(701)},
+		uint64(699),
+		[]uint32{1, 2, 3, 4},
+		16,
+		nil,
+		"gpu",
+		nil,
+		nil,
+		1,
+		"sliding_window",
+		4096,
+	}
+
+	rawBytes, err := msgpack.Marshal(vllmEvent)
+	require.NoError(t, err)
+
+	event, err := adapter.decodeVLLMEvent(rawBytes)
+	require.NoError(t, err)
+
+	blockStored, ok := event.(*kvevents.BlockStoredEvent)
+	require.True(t, ok)
+	require.NotNil(t, blockStored.GroupID)
+	assert.Equal(t, 1, *blockStored.GroupID)
+	assert.Equal(t, "sliding_window", blockStored.KVCacheSpecKind)
+	require.NotNil(t, blockStored.KVCacheSpecSlidingWindow)
+	assert.Equal(t, 4096, *blockStored.KVCacheSpecSlidingWindow)
+}
+
+// TestDecodeVLLMEvent_BlockRemovedGroupField tests group-aware removals.
+func TestDecodeVLLMEvent_BlockRemovedGroupField(t *testing.T) {
+	adapter := NewVLLMAdapter()
+
+	vllmEvent := []any{
+		"BlockRemoved",
+		[]any{uint64(800)},
+		"gpu",
+		1,
+	}
+
+	rawBytes, err := msgpack.Marshal(vllmEvent)
+	require.NoError(t, err)
+
+	event, err := adapter.decodeVLLMEvent(rawBytes)
+	require.NoError(t, err)
+
+	blockRemoved, ok := event.(*kvevents.BlockRemovedEvent)
+	require.True(t, ok)
+	require.NotNil(t, blockRemoved.GroupID)
+	assert.Equal(t, 1, *blockRemoved.GroupID)
 }
 
 // TestDecodeVLLMEvent_BlockRemovedMissingMedium tests backward compat for BlockRemoved.

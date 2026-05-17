@@ -52,6 +52,10 @@ func makeEngineKeys(n int, base uint64) []uint64 {
 	return keys
 }
 
+func intPtr(v int) *int {
+	return &v
+}
+
 // TestCanonicalWritePath_FallbackLegacy verifies that when BlockSize equals
 // the engine block size, the pool takes the 1:1 path: engine keys are passed
 // directly to Index.Add with 1:1 mapping.
@@ -251,6 +255,70 @@ func TestCanonicalEviction_Eager(t *testing.T) {
 	// Verify engine key 0 is no longer resolvable
 	_, err = idx.GetRequestKey(ctx, kvblock.BlockHash(engineKeys[0]))
 	assert.Error(t, err, "evicted engine key should not be resolvable")
+}
+
+// TestGroupAwareEvictionPreservesOtherGroups verifies HMA behavior: removing
+// an engine hash from one KV cache group must not evict the same hash from
+// another group.
+func TestGroupAwareEvictionPreservesOtherGroups(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, tp := newTestPool(t, 64)
+
+	tokens := makeTokens(64)
+	engineKeys := makeEngineKeys(1, 900)
+	fullGroup := 0
+	swaGroup := 1
+
+	batch := &EventBatch{
+		Events: []GenericEvent{
+			&BlockStoredEvent{
+				BlockHashes:     engineKeys,
+				Tokens:          tokens,
+				GroupID:         &fullGroup,
+				KVCacheSpecKind: "full_attention",
+			},
+			&BlockStoredEvent{
+				BlockHashes:              engineKeys,
+				Tokens:                   tokens,
+				GroupID:                  &swaGroup,
+				KVCacheSpecKind:          "sliding_window",
+				KVCacheSpecSlidingWindow: intPtr(64),
+			},
+		},
+	}
+	pool.processEventBatch(ctx, batch, "pod-hma", "test-model")
+
+	canonicalKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+	require.NoError(t, err)
+	require.Len(t, canonicalKeys, 1)
+
+	result, err := idx.Lookup(ctx, canonicalKeys, nil)
+	require.NoError(t, err)
+	require.Len(t, result[canonicalKeys[0]], 2)
+
+	removeBatch := &EventBatch{
+		Events: []GenericEvent{
+			&BlockRemovedEvent{
+				BlockHashes: engineKeys,
+				GroupID:     &swaGroup,
+			},
+		},
+	}
+	pool.processEventBatch(ctx, removeBatch, "pod-hma", "test-model")
+
+	result, err = idx.Lookup(ctx, canonicalKeys, nil)
+	require.NoError(t, err)
+	require.Len(t, result[canonicalKeys[0]], 1)
+	assert.True(t, result[canonicalKeys[0]][0].HasGroupID)
+	assert.Equal(t, fullGroup, result[canonicalKeys[0]][0].GroupID)
+	assert.Equal(t, "full_attention", result[canonicalKeys[0]][0].KVCacheSpecKind)
+
+	fullKey, err := idx.GetRequestKeyForGroup(ctx, kvblock.BlockHash(engineKeys[0]), &fullGroup)
+	require.NoError(t, err)
+	assert.Equal(t, canonicalKeys[0], fullKey)
+
+	_, err = idx.GetRequestKeyForGroup(ctx, kvblock.BlockHash(engineKeys[0]), &swaGroup)
+	assert.Error(t, err)
 }
 
 // TestCanonicalWritePath_CrossEngineScoring verifies that two engines with different block sizes

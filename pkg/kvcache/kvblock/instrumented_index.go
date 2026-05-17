@@ -68,6 +68,10 @@ func (m *instrumentedIndex) GetRequestKey(ctx context.Context, engineKey BlockHa
 	return m.next.GetRequestKey(ctx, engineKey)
 }
 
+func (m *instrumentedIndex) GetRequestKeyForGroup(ctx context.Context, engineKey BlockHash, groupID *int) (BlockHash, error) {
+	return m.next.GetRequestKeyForGroup(ctx, engineKey, groupID)
+}
+
 func recordHitMetrics(keyToPods map[BlockHash][]PodEntry) {
 	podCount := make(map[string]int)
 	for _, pods := range keyToPods {

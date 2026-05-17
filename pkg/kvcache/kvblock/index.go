@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/llm-d/llm-d-kv-cache/pkg/kvcache/metrics"
@@ -146,6 +147,10 @@ type Index interface {
 	Evict(ctx context.Context, key BlockHash, keyType KeyType, entries []PodEntry) error
 	// GetRequestKey returns the requestKey associated with the given engineKey.
 	GetRequestKey(ctx context.Context, engineKey BlockHash) (BlockHash, error)
+	// GetRequestKeyForGroup returns the requestKey associated with the given
+	// engineKey in a specific KV cache group. A nil groupID uses legacy
+	// ungrouped engine-key mappings.
+	GetRequestKeyForGroup(ctx context.Context, engineKey BlockHash, groupID *int) (BlockHash, error)
 }
 
 // KeyType indicates whether a key passed to Evict is an engine key or a request key.
@@ -178,15 +183,125 @@ type PodEntry struct {
 	PodIdentifier string
 	// DeviceTier is the tier of the device where the KV-block is stored.
 	DeviceTier string
+	// GroupID identifies the KV cache group that owns this entry when the
+	// inference engine emits group-aware KV events.
+	GroupID int
+	// HasGroupID indicates whether GroupID was present on the source event.
+	HasGroupID bool
+	// KVCacheSpecKind classifies the cache group, for example "full_attention"
+	// or "sliding_window" for hybrid attention models.
+	KVCacheSpecKind string
+	// KVCacheSpecSlidingWindow is the token window for sliding-window groups.
+	KVCacheSpecSlidingWindow int
+	// HasKVCacheSpecSlidingWindow indicates whether KVCacheSpecSlidingWindow
+	// was present on the source event.
+	HasKVCacheSpecSlidingWindow bool
 	// Speculative indicates the entry was added predictively before a KV event confirmed it.
 	Speculative bool
 }
 
 // String returns a string representation of the PodEntry.
 func (e *PodEntry) String() string {
+	if e == nil {
+		return ""
+	}
+
+	tier := e.DeviceTier
+	if e.HasGroupID {
+		tier += fmt.Sprintf("#group=%d", e.GroupID)
+	}
+	if e.KVCacheSpecKind != "" {
+		tier += "#kind=" + e.KVCacheSpecKind
+	}
+	if e.HasKVCacheSpecSlidingWindow {
+		tier += fmt.Sprintf("#window=%d", e.KVCacheSpecSlidingWindow)
+	}
+
 	suffix := ""
 	if e.Speculative {
 		suffix = "[speculative]"
 	}
-	return fmt.Sprintf("%s@%s%s", e.PodIdentifier, e.DeviceTier, suffix)
+	return fmt.Sprintf("%s@%s%s", e.PodIdentifier, tier, suffix)
+}
+
+// ParsePodEntry decodes the stable string representation used by Redis-like
+// backends. It also accepts the legacy "pod@tier[speculative]" form.
+func ParsePodEntry(value string) PodEntry {
+	pod, tier, ok := strings.Cut(value, "@")
+	if !ok {
+		return PodEntry{PodIdentifier: value}
+	}
+
+	speculative := false
+	if idx := strings.Index(tier, "["); idx != -1 {
+		speculative = strings.Contains(tier[idx:], "speculative")
+		tier = tier[:idx]
+	}
+
+	entry := PodEntry{PodIdentifier: pod, Speculative: speculative}
+	parts := strings.Split(tier, "#")
+	entry.DeviceTier = parts[0]
+	for _, part := range parts[1:] {
+		key, val, found := strings.Cut(part, "=")
+		if !found {
+			continue
+		}
+		switch key {
+		case "group":
+			groupID, err := strconv.Atoi(val)
+			if err == nil {
+				entry.GroupID = groupID
+				entry.HasGroupID = true
+			}
+		case "kind":
+			entry.KVCacheSpecKind = val
+		case "window":
+			window, err := strconv.Atoi(val)
+			if err == nil {
+				entry.KVCacheSpecSlidingWindow = window
+				entry.HasKVCacheSpecSlidingWindow = true
+			}
+		}
+	}
+
+	return entry
+}
+
+// EngineKeyScope identifies an engine hash within an optional KV cache group.
+// vLLM may reuse the same block hash across full-attention and sliding-window
+// groups, so group-aware events must not share engine-key mappings.
+type EngineKeyScope struct {
+	Hash       BlockHash
+	GroupID    int
+	HasGroupID bool
+}
+
+func newEngineKeyScope(hash BlockHash, groupID *int) EngineKeyScope {
+	if groupID == nil {
+		return EngineKeyScope{Hash: hash}
+	}
+	return EngineKeyScope{Hash: hash, GroupID: *groupID, HasGroupID: true}
+}
+
+func groupIDFromEntry(entry PodEntry) *int {
+	if !entry.HasGroupID {
+		return nil
+	}
+	return &entry.GroupID
+}
+
+// PodEntryMatchesEviction reports whether an indexed entry should be removed
+// by an eviction entry. Remove events do not carry cache-spec metadata, so the
+// stable identity is pod, device tier, group scope, and speculative state.
+func PodEntryMatchesEviction(indexed, evict PodEntry) bool {
+	if indexed.PodIdentifier != evict.PodIdentifier ||
+		indexed.DeviceTier != evict.DeviceTier ||
+		indexed.Speculative != evict.Speculative ||
+		indexed.HasGroupID != evict.HasGroupID {
+		return false
+	}
+	if indexed.HasGroupID && indexed.GroupID != evict.GroupID {
+		return false
+	}
+	return true
 }

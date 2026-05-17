@@ -71,7 +71,7 @@ func NewCostAwareMemoryIndex(cfg *CostAwareMemoryIndexConfig) (*CostAwareMemoryI
 		return nil, fmt.Errorf("failed to initialize cost aware index: %w", err)
 	}
 
-	requestKeys, err := lru.New[BlockHash, []BlockHash](defaultNumCounters)
+	requestKeys, err := lru.New[EngineKeyScope, []BlockHash](defaultNumCounters)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize in-memory engine key map: %w", err)
 	}
@@ -93,7 +93,7 @@ type CostAwareMemoryIndex struct {
 	// data holds the mapping of request keys to sets of pod identifiers.
 	data *ristretto.Cache[string, *CostPodCache]
 	// requestKeys holds the mapping of engine keys to request keys.
-	requestKeys *lru.Cache[BlockHash, []BlockHash]
+	requestKeys *lru.Cache[EngineKeyScope, []BlockHash]
 	// mu protects concurrent access to the index operations
 	mu sync.RWMutex
 }
@@ -186,15 +186,18 @@ func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys 
 	//   many:1 (4 eng, 1 req) -> E0->R0, E1->R0, E2->R0, E3->R0
 	//   1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
 	if engineKeys != nil {
-		newMappings := make(map[BlockHash][]BlockHash)
-		n := max(len(engineKeys), len(requestKeys))
-		for i := 0; i < n; i++ {
-			ek := engineKeys[i*len(engineKeys)/n]
-			rk := requestKeys[i*len(requestKeys)/n]
-			newMappings[ek] = append(newMappings[ek], rk)
-		}
-		for ek, rks := range newMappings {
-			m.requestKeys.Add(ek, rks)
+		for _, entry := range entries {
+			newMappings := make(map[EngineKeyScope][]BlockHash)
+			n := max(len(engineKeys), len(requestKeys))
+			for i := 0; i < n; i++ {
+				ek := engineKeys[i*len(engineKeys)/n]
+				rk := requestKeys[i*len(requestKeys)/n]
+				scope := newEngineKeyScope(ek, groupIDFromEntry(entry))
+				newMappings[scope] = append(newMappings[scope], rk)
+			}
+			for scope, rks := range newMappings {
+				m.requestKeys.Add(scope, rks)
+			}
 		}
 	}
 
@@ -289,23 +292,26 @@ func (m *CostAwareMemoryIndex) Evict(ctx context.Context, key BlockHash, keyType
 
 	switch keyType {
 	case EngineKey:
-		rks, found := m.requestKeys.Get(key)
-		if !found {
-			traceLogger.Info("engineKey not found in mapping, nothing to evict", "engineKey", key)
-			return nil
-		}
-		for _, rk := range rks {
-			m.evictPodsFromRequestKey(rk, key, entries, traceLogger)
-		}
-		allEmpty := true
-		for _, rk := range rks {
-			if pc, found := m.data.Get(rk.String()); found && pc != nil && pc.Len() > 0 {
-				allEmpty = false
-				break
+		for _, entry := range entries {
+			scope := newEngineKeyScope(key, groupIDFromEntry(entry))
+			rks, found := m.requestKeys.Get(scope)
+			if !found {
+				traceLogger.Info("engineKey not found in mapping, nothing to evict", "engineKey", key, "group", scope.GroupID)
+				continue
 			}
-		}
-		if allEmpty {
-			m.requestKeys.Remove(key)
+			for _, rk := range rks {
+				m.evictPodsFromRequestKey(rk, key, []PodEntry{entry}, traceLogger)
+			}
+			allEmpty := true
+			for _, rk := range rks {
+				if pc, found := m.data.Get(rk.String()); found && pc != nil && costPodCacheHasScopedEntries(pc, scope) {
+					allEmpty = false
+					break
+				}
+			}
+			if allEmpty {
+				m.requestKeys.Remove(scope)
+			}
 		}
 		m.data.Wait()
 		return nil
@@ -316,6 +322,22 @@ func (m *CostAwareMemoryIndex) Evict(ctx context.Context, key BlockHash, keyType
 	default:
 		return fmt.Errorf("unknown key type: %d", keyType)
 	}
+}
+
+func costPodCacheHasScopedEntries(podCache *CostPodCache, scope EngineKeyScope) bool {
+	found := false
+	podCache.cache.Range(func(key, _ interface{}) bool {
+		entry, ok := key.(PodEntry)
+		if !ok {
+			return true
+		}
+		if entry.HasGroupID == scope.HasGroupID && (!entry.HasGroupID || entry.GroupID == scope.GroupID) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 // evictPodsFromRequestKey removes the given pod entries from a single request key's cache.
@@ -332,9 +354,19 @@ func (m *CostAwareMemoryIndex) evictPodsFromRequestKey(
 
 	podCacheLenBefore := podCache.Len()
 
-	for _, entry := range entries {
-		podCache.Delete(entry)
-	}
+	podCache.cache.Range(func(key, _ interface{}) bool {
+		indexedEntry, ok := key.(PodEntry)
+		if !ok {
+			return true
+		}
+		for _, evictEntry := range entries {
+			if PodEntryMatchesEviction(indexedEntry, evictEntry) {
+				podCache.Delete(indexedEntry)
+				break
+			}
+		}
+		return true
+	})
 
 	if podCache.Len() == 0 {
 		m.data.Del(keyStr)
@@ -348,7 +380,14 @@ func (m *CostAwareMemoryIndex) evictPodsFromRequestKey(
 // GetRequestKey returns the last request key (highest index in the chain) associated with the given engineKey.
 // Returns an error if the engineKey is not mapped (e.g., evicted earlier).
 func (m *CostAwareMemoryIndex) GetRequestKey(ctx context.Context, engineKey BlockHash) (BlockHash, error) {
-	rks, found := m.requestKeys.Get(engineKey)
+	return m.GetRequestKeyForGroup(ctx, engineKey, nil)
+}
+
+// GetRequestKeyForGroup returns the last request key associated with the given
+// engineKey in the optional KV cache group.
+func (m *CostAwareMemoryIndex) GetRequestKeyForGroup(_ context.Context, engineKey BlockHash, groupID *int) (BlockHash, error) {
+	scope := newEngineKeyScope(engineKey, groupID)
+	rks, found := m.requestKeys.Get(scope)
 	if !found || len(rks) == 0 {
 		return EmptyBlockHash, fmt.Errorf("engine key not found: %s", engineKey.String())
 	}

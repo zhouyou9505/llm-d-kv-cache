@@ -99,6 +99,39 @@ func TestLongestPrefixScorerDifferentTiers(t *testing.T) {
 	}
 }
 
+func TestLongestPrefixScorerGroupAwareHMA(t *testing.T) {
+	scorer := &kvcache.LongestPrefixScorer{
+		MediumWeights: map[string]float64{"gpu": 1.0},
+		GroupScoring: &kvcache.KVCacheGroupScoringConfig{
+			FullAttentionGroupIDs:   []int{0},
+			SlidingWindowGroupIDs:   []int{1},
+			SlidingWindowBlockCount: 2,
+		},
+	}
+	blockKeys := int64KeysToKVBlockKeys([]uint64{1001, 1002, 1003, 1004})
+
+	full := func(pod string) kvblock.PodEntry {
+		return kvblock.PodEntry{PodIdentifier: pod, DeviceTier: "gpu", GroupID: 0, HasGroupID: true}
+	}
+	swa := func(pod string) kvblock.PodEntry {
+		return kvblock.PodEntry{PodIdentifier: pod, DeviceTier: "gpu", GroupID: 1, HasGroupID: true}
+	}
+
+	hitmap := map[kvblock.BlockHash][]kvblock.PodEntry{
+		// Outside the SWA window, full-attention only is enough.
+		1001: {full(podA), full(podB)},
+		1002: {full(podA), full(podB)},
+		// Inside the SWA window, podA has both groups and podB only has full.
+		1003: {full(podA), swa(podA), full(podB)},
+		1004: {full(podA), swa(podA), full(podB)},
+	}
+
+	scored, err := scorer.Score(context.Background(), blockKeys, hitmap)
+	assert.NoError(t, err)
+	assert.InDelta(t, 4.0, scored[podA], 0.0001)
+	assert.InDelta(t, 2.0, scored[podB], 0.0001)
+}
+
 func int64KeysToKVBlockKeys(keys []uint64) []kvblock.BlockHash {
 	kvKeys := make([]kvblock.BlockHash, len(keys))
 	for i, key := range keys {

@@ -65,13 +65,16 @@ type EngineAdapter interface {
 
 // BlockStoredEvent represents blocks being added to the cache.
 type BlockStoredEvent struct {
-	BlockHashes []uint64
-	Tokens      []uint32
-	ParentHash  uint64
-	DeviceTier  string
-	LoraID      *int
-	LoraName    *string
-	ExtraKeys   [][]any
+	BlockHashes              []uint64
+	Tokens                   []uint32
+	ParentHash               uint64
+	DeviceTier               string
+	LoraID                   *int
+	LoraName                 *string
+	ExtraKeys                [][]any
+	GroupID                  *int
+	KVCacheSpecKind          string
+	KVCacheSpecSlidingWindow *int
 }
 
 // Type returns the event type.
@@ -83,6 +86,7 @@ func (e *BlockStoredEvent) Type() EventType {
 type BlockRemovedEvent struct {
 	BlockHashes []uint64
 	DeviceTier  string
+	GroupID     *int
 }
 
 // Type returns the event type.

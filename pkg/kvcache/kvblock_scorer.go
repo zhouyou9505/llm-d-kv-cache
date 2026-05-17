@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	"github.com/llm-d/llm-d-kv-cache/pkg/kvcache/kvblock"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 // KVScoringStrategy defines the strategy used to score pods for KV cache block reuse.
@@ -34,7 +35,18 @@ const (
 // KVBlockScorerConfig holds the configuration for the KVBlockScorer.
 type KVBlockScorerConfig struct {
 	ScoringStrategy KVScoringStrategy
-	BackendConfigs  []*KVCacheBackendConfig `json:"backendConfigs"`
+	BackendConfigs  []*KVCacheBackendConfig    `json:"backendConfigs"`
+	GroupScoring    *KVCacheGroupScoringConfig `json:"groupScoring,omitempty"`
+}
+
+// KVCacheGroupScoringConfig enables group-aware scoring for hybrid attention
+// models. Blocks outside SlidingWindowBlockCount require only full-attention
+// groups; trailing blocks inside the window require both full-attention and
+// sliding-window groups.
+type KVCacheGroupScoringConfig struct {
+	FullAttentionGroupIDs   []int `json:"fullAttentionGroupIDs,omitempty"`
+	SlidingWindowGroupIDs   []int `json:"slidingWindowGroupIDs,omitempty"`
+	SlidingWindowBlockCount int   `json:"slidingWindowBlockCount,omitempty"`
 }
 
 // DefaultKVBlockScorerConfig returns the default configuration for the KVBlockScorer.
@@ -68,6 +80,7 @@ func NewKVBlockScorer(config *KVBlockScorerConfig) (KVBlockScorer, error) {
 
 		return &LongestPrefixScorer{
 			MediumWeights: weightMap,
+			GroupScoring:  config.GroupScoring,
 		}, nil
 	default:
 		return nil, fmt.Errorf("unsupported scoring strategy: %s", config.ScoringStrategy)
@@ -79,6 +92,7 @@ func NewKVBlockScorer(config *KVBlockScorerConfig) (KVBlockScorer, error) {
 type LongestPrefixScorer struct {
 	// mediumWeights maps medium/device tier names to their scoring weights
 	MediumWeights map[string]float64
+	GroupScoring  *KVCacheGroupScoringConfig
 }
 
 // Strategy returns the strategy type: LongestPrefixMatch.
@@ -102,6 +116,95 @@ func fillMaxWeights(dst map[string]float64, entries []kvblock.PodEntry, mediumWe
 	}
 }
 
+type podGroupState struct {
+	maxWeight    float64
+	hasUngrouped bool
+	groups       sets.Set[int]
+}
+
+func buildPodGroupStates(entries []kvblock.PodEntry, mediumWeights map[string]float64) map[string]podGroupState {
+	states := make(map[string]podGroupState)
+	for _, entry := range entries {
+		weight := 1.0
+		if mediumWeights != nil {
+			if w, exists := mediumWeights[entry.DeviceTier]; exists {
+				weight = w
+			}
+		}
+
+		state := states[entry.PodIdentifier]
+		if state.maxWeight == 0 || weight > state.maxWeight {
+			state.maxWeight = weight
+		}
+		if entry.HasGroupID {
+			if state.groups == nil {
+				state.groups = sets.New[int]()
+			}
+			state.groups.Insert(entry.GroupID)
+		} else {
+			state.hasUngrouped = true
+		}
+		states[entry.PodIdentifier] = state
+	}
+	return states
+}
+
+func hasAllGroups(groups, required sets.Set[int]) bool {
+	for groupID := range required {
+		if !groups.Has(groupID) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *LongestPrefixScorer) groupAwareWeights(
+	keyIndex, keyCount int,
+	entries []kvblock.PodEntry,
+) map[string]float64 {
+	fullGroups := sets.New(s.GroupScoring.FullAttentionGroupIDs...)
+	swaGroups := sets.New(s.GroupScoring.SlidingWindowGroupIDs...)
+	requireSWA := s.GroupScoring.SlidingWindowBlockCount > 0 &&
+		keyIndex >= keyCount-s.GroupScoring.SlidingWindowBlockCount
+
+	weights := make(map[string]float64)
+	for pod, state := range buildPodGroupStates(entries, s.MediumWeights) {
+		if state.hasUngrouped {
+			weights[pod] = state.maxWeight
+			continue
+		}
+		if len(state.groups) == 0 {
+			continue
+		}
+
+		fullOK := true
+		if len(fullGroups) > 0 {
+			fullOK = hasAllGroups(state.groups, fullGroups)
+		}
+		swaOK := true
+		if requireSWA && len(swaGroups) > 0 {
+			swaOK = hasAllGroups(state.groups, swaGroups)
+		}
+		if fullOK && swaOK {
+			weights[pod] = state.maxWeight
+		}
+	}
+	return weights
+}
+
+func (s *LongestPrefixScorer) weightsForKey(
+	keyIndex, keyCount int,
+	entries []kvblock.PodEntry,
+	scratch map[string]float64,
+) map[string]float64 {
+	clear(scratch)
+	if s.GroupScoring == nil {
+		fillMaxWeights(scratch, entries, s.MediumWeights)
+		return scratch
+	}
+	return s.groupAwareWeights(keyIndex, keyCount, entries)
+}
+
 // Score implements the longest prefix scoring logic with weighted sum based on BackendConfig.
 func (s *LongestPrefixScorer) Score(
 	_ context.Context,
@@ -118,7 +221,7 @@ func (s *LongestPrefixScorer) Score(
 	curWeights := make(map[string]float64)
 
 	// Build weight index for the first key in a single pass over entries.
-	fillMaxWeights(curWeights, keyToPods[keys[0]], s.MediumWeights)
+	curWeights = s.weightsForKey(0, len(keys), keyToPods[keys[0]], curWeights)
 
 	// activePods tracks pods still in the consecutive prefix chain.
 	// Using a plain map and in-place deletion avoids allocating new sets
@@ -135,8 +238,7 @@ func (s *LongestPrefixScorer) Score(
 		}
 
 		// Reuse scratch map: clear and refill for current key.
-		clear(curWeights)
-		fillMaxWeights(curWeights, keyToPods[keys[i]], s.MediumWeights)
+		curWeights = s.weightsForKey(i, len(keys), keyToPods[keys[i]], curWeights)
 
 		// In-place intersection: delete pods from activePods that are not
 		// in the current key, and accumulate scores for those that remain.
