@@ -43,7 +43,8 @@ The indexer configuration structure for the KV Cache Indexer module.
 {
   "kvBlockIndexConfig": { ... },
   "tokenizersPoolConfig": { ... },
-  "kvCacheBackendConfigs": { ... }
+  "kvCacheBackendConfigs": { ... },
+  "kvCacheGroupScoring": { ... }
 }
 ```
 
@@ -52,6 +53,7 @@ The indexer configuration structure for the KV Cache Indexer module.
 | `kvBlockIndexConfig` | [IndexConfig](#index-configuration-indexconfig) | Configuration for KV block indexing | See defaults |
 | `tokenizersPoolConfig` | [Config](#tokenization-pool-configuration-config) | **Deprecated.** Configuration for the in-process tokenization pool. Leave unset (`null`) and tokenize externally; the indexer accepts token IDs via `ScoreTokens`. | `null` |
 | `kvCacheBackendConfigs` | [KVCacheBackendConfig](#kv-cache-backend-configuration-kvcachebackendconfig) | Configuration for KV Cache Device Backends | See defaults |
+| `kvCacheGroupScoring` | [KVCacheGroupScoringConfig](#kv-cache-group-scoring-configuration-kvcachegroupscoringconfig) | Optional HMA-aware scoring configuration. When set, prefix scoring requires full-attention groups for all matched blocks and sliding-window groups only for the trailing window. | `null` |
 
 
 ## Complete Example Configuration
@@ -89,9 +91,34 @@ Here's a complete configuration example with all options:
       "name": "cpu",
       "weight": 0.8
     }
-  ]
+  ],
+  "kvCacheGroupScoring": {
+    "fullAttentionGroupIDs": [0],
+    "slidingWindowGroupIDs": [1],
+    "slidingWindowBlockCount": 8
+  }
 }
 ```
+
+### KV Cache Group Scoring Configuration (`KVCacheGroupScoringConfig`)
+
+Enables HMA-aware scoring for hybrid attention models. The group IDs must match
+the engine KV event metadata, for example vLLM `group_idx` values. The sliding
+window is expressed in canonical KV blocks, not tokens.
+
+```json
+{
+  "fullAttentionGroupIDs": [0],
+  "slidingWindowGroupIDs": [1],
+  "slidingWindowBlockCount": 8
+}
+```
+
+| Field | Type | Description | Default |
+|-------|------|-------------|---------|
+| `fullAttentionGroupIDs` | `array<int>` | KV cache groups that must be present for every routable prefix block. | `[]` |
+| `slidingWindowGroupIDs` | `array<int>` | KV cache groups that are required only inside the trailing sliding-window block range. | `[]` |
+| `slidingWindowBlockCount` | `integer` | Number of trailing canonical KV blocks that require sliding-window groups. Set from model SWA window divided by canonical block size. | `0` |
 
 ## KV-Block Index Configuration
 

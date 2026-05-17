@@ -38,9 +38,10 @@ import (
 // The configuration cover the different components found in the Indexer
 // module.
 type Config struct {
-	KVBlockIndexConfig  *kvblock.IndexConfig    `json:"kvBlockIndexConfig"`
-	KVBlockScorerConfig *KVBlockScorerConfig    // not exported
-	BackendConfigs      []*KVCacheBackendConfig `json:"kvCacheBackendConfigs"`
+	KVBlockIndexConfig  *kvblock.IndexConfig       `json:"kvBlockIndexConfig"`
+	KVBlockScorerConfig *KVBlockScorerConfig       // not exported
+	BackendConfigs      []*KVCacheBackendConfig    `json:"kvCacheBackendConfigs"`
+	GroupScoring        *KVCacheGroupScoringConfig `json:"kvCacheGroupScoring,omitempty"`
 
 	// TokenizersPoolConfig configures the in-process tokenization pool.
 	// Leaving it nil disables the pool; the prompt-string entry points then
@@ -92,8 +93,18 @@ func NewKVCacheIndexer(ctx context.Context, config *Config, tokenProcessor kvblo
 	// When tracing is not configured, otel.Tracer() returns a no-op implementation.
 	kvBlockIndex = kvblock.NewTracedIndex(kvBlockIndex)
 
+	if config.KVBlockScorerConfig == nil {
+		config.KVBlockScorerConfig = DefaultKVBlockScorerConfig()
+	}
+
 	// override backend configs with the ones from the config, if the defaults are not used.
+	if config.BackendConfigs == nil {
+		config.BackendConfigs = DefaultKVCacheBackendConfig()
+	}
 	config.KVBlockScorerConfig.BackendConfigs = config.BackendConfigs
+	if config.GroupScoring != nil {
+		config.KVBlockScorerConfig.GroupScoring = config.GroupScoring
+	}
 	scorer, err := NewKVBlockScorer(config.KVBlockScorerConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create KVBlockScorer: %w", err)
